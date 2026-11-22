@@ -37,10 +37,29 @@ static pthread_cond_t wake = PTHREAD_COND_INITIALIZER;
 static int generation;
 static bool started;
 
-static const char *key_of(const char *path)
+static float tw_cs = -1, tw_ar = -1, tw_od = -1, tw_hp = -1;
+static double tw_rate;
+
+void stars_tweak(float cs, float ar, float od, float hp, double rate)
 {
+    pthread_mutex_lock(&lock);
+    tw_cs = cs, tw_ar = ar, tw_od = od, tw_hp = hp, tw_rate = rate;
+    pthread_mutex_unlock(&lock);
+}
+
+/* the path under Songs/, with the tweak after a \x1f when the mods use one */
+static const char *key_of(const char *path, int mods)
+{
+    static __thread char buf[800];
     size_t n = strlen(SONGS_PREFIX);
-    return strncmp(path, SONGS_PREFIX, n) == 0 ? path + n : path;
+    const char *k = strncmp(path, SONGS_PREFIX, n) == 0 ? path + n : path;
+    bool da = mods & OSU5_MOD_DIFFADJUST;
+    bool rate = tw_rate > 0 && mods & (OSU5_MOD_DOUBLETIME | OSU5_MOD_HALFTIME);
+    if (!da && !rate)
+        return k;
+    snprintf(buf, sizeof(buf), "%s\x1f%g %g %g %g %g", k, da ? tw_cs : -1, da ? tw_ar : -1, da ? tw_od : -1,
+             da ? tw_hp : -1, rate ? tw_rate : 0);
+    return buf;
 }
 
 static uint32_t hash(const char *s, int mods)
@@ -89,7 +108,16 @@ static void *worker(void *arg)
         int mods = s->mods;
         pthread_mutex_unlock(&lock);
 
-        float v = osu5_stars(path, mods);
+        float v;
+        char *tweak = strchr(path, '\x1f');
+        float t[5] = {-1, -1, -1, -1, 0};
+        if (tweak) {
+            *tweak = 0;
+            sscanf(tweak + 1, "%f %f %f %f %f", &t[0], &t[1], &t[2], &t[3], &t[4]);
+            v = osu5_stars_with(path, mods & ~OSU5_MOD_DIFFADJUST, t[0], t[1], t[2], t[3], t[4]);
+        } else {
+            v = osu5_stars(path, mods);
+        }
 
         pthread_mutex_lock(&lock);
         s->stars = v < 0 ? -2 : v;
@@ -149,7 +177,7 @@ void stars_init(void)
 float stars_get(const char *osu_path, int mods)
 {
     pthread_mutex_lock(&lock);
-    slot *s = find(key_of(osu_path), mods, false);
+    slot *s = find(key_of(osu_path, mods), mods, false);
     float v = s && s->state == DONE ? s->stars : -1;
     pthread_mutex_unlock(&lock);
     return v;
@@ -160,7 +188,7 @@ void stars_want(const char *osu_path, int mods, bool urgent)
     if (!started)
         return;
     pthread_mutex_lock(&lock);
-    slot *s = find(key_of(osu_path), mods, true);
+    slot *s = find(key_of(osu_path, mods), mods, true);
     if (s && s->state == EMPTY && qcount < QUEUE) {
         int idx = (int)(s - table);
         if (urgent) {
@@ -201,5 +229,5 @@ int stars_mods(int mods)
     /* Nightcore / Daycore rate the same as the speed change they come with */
     if (mods & OSU5_MOD_NIGHTCORE) mods |= OSU5_MOD_DOUBLETIME;
     if (mods & OSU5_MOD_DAYCORE) mods |= OSU5_MOD_HALFTIME;
-    return mods & (OSU5_MOD_EASY | OSU5_MOD_HARDROCK | OSU5_MOD_HIDDEN | OSU5_MOD_DOUBLETIME | OSU5_MOD_HALFTIME);
+    return mods & (OSU5_MOD_EASY | OSU5_MOD_HARDROCK | OSU5_MOD_HIDDEN | OSU5_MOD_DOUBLETIME | OSU5_MOD_HALFTIME | OSU5_MOD_DIFFADJUST);
 }

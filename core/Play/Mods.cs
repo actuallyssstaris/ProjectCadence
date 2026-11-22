@@ -34,13 +34,33 @@ namespace Osu5.Play
         public static float CsOverride = -1, ArOverride = -1, OdOverride = -1, HpOverride = -1;
         public static double CustomRate;
 
+        // the star worker rates maps with other settings than the game is
+        // playing with; these stay on its own thread
+        [ThreadStatic] static bool own;
+        [ThreadStatic] static float ownCs, ownAr, ownOd, ownHp;
+        [ThreadStatic] static double ownRate;
+
+        public static void UseOwn(float cs, float ar, float od, float hp, double rate)
+        {
+            own = true;
+            ownCs = cs;
+            ownAr = ar;
+            ownOd = od;
+            ownHp = hp;
+            ownRate = rate;
+        }
+
+        public static void UseShared() => own = false;
+
         public static void ApplyToDifficulty(BeatmapDifficulty d, Mods mods)
         {
             applyEasyHard(d, mods);
-            if (CsOverride >= 0) d.CircleSize = CsOverride;
-            if (ArOverride >= 0) d.ApproachRate = ArOverride;
-            if (OdOverride >= 0) d.OverallDifficulty = OdOverride;
-            if (HpOverride >= 0) d.DrainRate = HpOverride;
+            float cs = own ? ownCs : CsOverride, ar = own ? ownAr : ArOverride;
+            float od = own ? ownOd : OdOverride, hp = own ? ownHp : HpOverride;
+            if (cs >= 0) d.CircleSize = cs;
+            if (ar >= 0) d.ApproachRate = ar;
+            if (od >= 0) d.OverallDifficulty = od;
+            if (hp >= 0) d.DrainRate = hp;
         }
 
         static void applyEasyHard(BeatmapDifficulty d, Mods mods)
@@ -81,8 +101,9 @@ namespace Osu5.Play
         {
             if ((mods & (Mods.DoubleTime | Mods.HalfTime)) == 0)
                 return 1;
-            if (CustomRate > 0)
-                return CustomRate;
+            double custom = own ? ownRate : CustomRate;
+            if (custom > 0)
+                return custom;
             return (mods & Mods.DoubleTime) != 0 ? 1.5 : 0.75;
         }
     }

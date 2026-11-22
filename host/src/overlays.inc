@@ -892,6 +892,8 @@ static void spectate_pull(void)
     int action = 0;
     int mode = app.ruleset;
     int n = mp_spec_take(got, 512, &action);
+    if (n > 0)
+        app.spec_rx = wall_ms();
     for (int i = 0; i < n; i++)
         replay_push(&app.watch, got[i].t, got[i].x, got[i].y, spec_keys(got[i].keys, mode, got[i].raw));
     /* they quit or failed */
@@ -919,6 +921,8 @@ static void spectate_frame(const pad_state *pad)
             app.mods = u->mods;
             app.watching = true;
             spec_live = true;
+            app.spec_rx = wall_ms();
+            app.spec_wait = false;
             if (!start_song(&app.songs.items[i])) {
                 app.watching = spec_live = false;
                 app.mods = app.saved_mods;

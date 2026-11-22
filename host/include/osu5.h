@@ -143,7 +143,9 @@ enum { OSU5_STR_TITLE, OSU5_STR_ARTIST, OSU5_STR_VERSION, OSU5_STR_CREATOR, OSU5
 int osu5_gc_check(void);
 float osu5_play_stars(void); /* the loaded map, with its mods */
 float osu5_pp(void);         /* the current score */
-float osu5_stars(const char *path, int mods); /* -1 on failure; safe off the main thread */ /* forces a collection, returns the gen0 count */
+float osu5_stars(const char *path, int mods); /* -1 on failure; safe off the main thread */
+/* the same with its own Difficulty Adjust (negative: the map's) and rate (0: 1.5 / 0.75) */
+float osu5_stars_with(const char *path, int mods, float cs, float ar, float od, float hp, double rate);
 int osu5_load(const char *path);
 void osu5_unload(void);
 void osu5_set_mods(int flags); /* applies from the next osu5_load */

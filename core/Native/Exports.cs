@@ -205,6 +205,33 @@ namespace Osu5.Native
             }
         }
 
+        // The same with Difficulty Adjust and a custom rate of its own, for the
+        // worker; the game's settings aren't touched.
+        [UnmanagedCallersOnly(EntryPoint = "osu5_stars_with", CallConvs = new[] { typeof(CallConvCdecl) })]
+        public static float StarsWith(byte* path, int flags, float cs, float ar, float od, float hp, double rate)
+        {
+            ModRules.UseOwn(cs, ar, od, hp, rate);
+            try
+            {
+                string p = Marshal.PtrToStringUTF8((IntPtr)path) ?? "";
+                int conv = (flags >> 28) & 3;
+                flags &= 0x0FFFFFFF;
+                var m = BeatmapDecoder.Decode(p, (Mods)flags);
+                MapConvert.To(m, conv);
+                if (m.Mode != 0)
+                    return (float)(Osu5.Stars.OtherStars.Calculate(m, (Mods)flags)?.Stars ?? -1);
+                return (float)Osu5.Stars.StarRating.Calculate(m, (Mods)flags).Stars;
+            }
+            catch
+            {
+                return -1;
+            }
+            finally
+            {
+                ModRules.UseShared();
+            }
+        }
+
         [UnmanagedCallersOnly(EntryPoint = "osu5_unload", CallConvs = new[] { typeof(CallConvCdecl) })]
         public static void Unload()
         {

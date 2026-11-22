@@ -20,4 +20,8 @@ int stars_generation(void);
 /* the mods that change star rating, out of a full mod set */
 int stars_mods(int mods);
 
+/* Difficulty Adjust's values and a custom DT / HT rate, for ratings asked
+ * with those mods on; negative leaves the map's, rate 0 is 1.5 / 0.75 */
+void stars_tweak(float cs, float ar, float od, float hp, double rate);
+
 #endif

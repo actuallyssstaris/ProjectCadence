@@ -203,6 +203,8 @@ static struct {
     replay rec;           /* the play going on now */
     replay watch;         /* the one being watched */
     bool watching;
+    bool spec_wait;       /* spectating: held until enough of their frames are here */
+    double spec_rx;       /* when their last frames came in */
     int rp_pos;
     int saved_mods;       /* the player's own, while a replay's are in */
     int64_t last_when;    /* last saved score / replay, 0 none */
@@ -559,8 +561,16 @@ static int core_mods(int mods)
 static void push_mod_settings(void)
 {
     bool da = app.mods & OSU5_MOD_DIFFADJUST;
+    double r = mod_rate(app.mods);
     osu5_mod_settings(da ? app.da[0] : -1, da ? app.da[1] : -1, da ? app.da[2] : -1, da ? app.da[3] : -1,
-                      mod_rate(app.mods) != 1.5 && mod_rate(app.mods) != 0.75 && mod_rate(app.mods) != 1 ? mod_rate(app.mods) : 0);
+                      r != 1.5 && r != 0.75 && r != 1 ? r : 0);
+}
+
+/* what the star cache rates Difficulty Adjust and custom speeds with */
+static void push_star_tweak(void)
+{
+    double r = mod_rate(app.mods);
+    stars_tweak(app.da[0], app.da[1], app.da[2], app.da[3], r != 1.5 && r != 0.75 && r != 1 ? r : 0);
 }
 
 /* same numbers as ModRules.ScoreMultiplier in the core */
@@ -825,9 +835,26 @@ static void play_frame(const pad_state *pad, float dt)
         if (spec_target) {
             spectate_pull();
             if (!spec_live) {
+                if (app.spec_wait)
+                    audio_music_pause(false);
+                app.spec_wait = false;
                 back_to_select();
                 return;
             }
+            /* frames come in bursts over the network: rather than play past
+             * them and judge late, hold the song until a second and a half is
+             * here. If they stop coming for a while they're done; let it run */
+            double have = app.watch.count ? app.watch.frames[app.watch.count - 1].t : -1e9;
+            bool quiet = wall_ms() - app.spec_rx > 5000;
+            if (!app.spec_wait && have < t && !quiet) {
+                app.spec_wait = true;
+                audio_music_pause(true);
+            } else if (app.spec_wait && (have > t + 1500 || quiet)) {
+                app.spec_wait = false;
+                audio_music_pause(false);
+            }
+            if (app.spec_wait)
+                return;
         }
         /* the recorded calls, at their own times, up to now */
         while (app.rp_pos < app.watch.count && app.watch.frames[app.rp_pos].t <= t) {
@@ -4983,6 +5010,7 @@ int main(void)
             }
         }
         log_where(screen_name(app.scr));
+        push_star_tweak();
         {
             /* frame time, smoothed; a slow frame is logged with where it happened */
             static double worst_reset;
@@ -5007,6 +5035,8 @@ int main(void)
             break;
         case SCREEN_PLAY:
             render_play();
+            if (app.spec_wait)
+                draw_text(GFX_W / 2, GFX_H / 2 - 20, 30, gfx_rgba(1, 1, 1, 0.8f), ALIGN_CENTRE, "buffering...");
             break;
         case SCREEN_PAUSE:
             render_play();
