@@ -17,7 +17,7 @@
 //   GET  /api/clans/top?mode=   GET /api/clans/info?tag=
 //
 // Rooms (the room object)
-//   POST /api/hello            {name, session?}        -> {token, id, now}  (a session names you)
+//   POST /api/hello            {session}               -> {token, id, now}  (accounts only)
 //   GET  /api/rooms?token=                             -> {rooms, lobby, online, watchers, now}
 //   POST /api/rooms            {token, name, password?}
 //   GET  /api/room?token=                              -> {room, lobby, online, watchers, now}
@@ -44,7 +44,7 @@
 import { accounts, adminCommand, reply, userForSession } from "./accounts.js";
 import { page } from "./web.js";
 
-const ROOMS_OBJECT = "main-6";
+const ROOMS_OBJECT = "main-7";
 const ROOM_CALLS = new Set([
   "/api/hello", "/api/rooms", "/api/room", "/api/join", "/api/leave", "/api/bye", "/api/map", "/api/settings", "/api/host",
   "/api/kick", "/api/team", "/api/mods", "/api/chat", "/api/lobby", "/api/ready", "/api/start", "/api/score", "/api/status",
@@ -130,10 +130,11 @@ export class Rooms {
 
     switch (url.pathname) {
       case "/api/hello": {
-        let name = String(body.name || "player").slice(0, 24).replace(/[^\x20-\x7e]/g, "?");
-        // signed-in players get their account name, so nobody can wear it
+        // rooms are for accounts; the name is always the account's
         const user = await userForSession(this.env, body.session).catch(() => null);
-        if (user) name = user.name;
+        if (!user) return reply({ error: "sign in to play in ProjectCadence rooms" }, 401);
+        if (user.restricted) return reply({ error: "this account is restricted" }, 403);
+        const name = user.name;
         const p = {
           id: this.nextPlayer++, name, account: !!user, user, session: body.session || "", token: crypto.randomUUID(),
           seen: now, room: 0, status: { action: 0, text: "", md5: "", mode: 0, mods: 0, beatmap_id: 0 },

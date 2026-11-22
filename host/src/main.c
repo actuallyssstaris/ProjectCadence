@@ -151,6 +151,8 @@ static struct {
     char mp_rooms_url[160], mp_bancho[96], mp_user[32], mp_pass[64];
     mp_state mps;         /* this frame's copy */
     int mp_sel, mp_cfg;   /* list cursor; field on the connect form */
+    int mp_filter;        /* lounge: all, open, playing */
+    bool acc_for_mp;      /* the account screen was opened on the way into rooms */
     kbd mp_kbd;
     bool mp_typing;
     bool mp_pick;         /* song select is choosing the room's map */
@@ -2553,17 +2555,19 @@ static void entry_done(void)
 {
     char *t = app.set_entry;
     switch (app.set_entering) {
-    case 1: {
-        /* "TAG" joins, "TAG Some Name" starts one */
-        char *space = strchr(t, ' ');
-        if (space) {
-            *space = 0;
-            account_clan_create(t, space + 1);
-        } else if (t[0]) {
-            account_clan_join(t);
-        }
+    case 1:
+        if (!t[0])
+            break;
+        snprintf(app.set_entry_keep, sizeof(app.set_entry_keep), "%.8s", t);
+        entry_open(6);
+        return;
+    case 6:
+        /* no name: join the tag; a name: start it */
+        if (t[0])
+            account_clan_create(app.set_entry_keep, t);
+        else
+            account_clan_join(app.set_entry_keep);
         break;
-    }
     case 2:
         snprintf(app.set_entry_keep, sizeof(app.set_entry_keep), "%s", t);
         entry_open(3);
@@ -2721,8 +2725,13 @@ static void settings_frame(const pad_state *pad)
             app.board_src = (app.board_src + (d < 0 ? 2 : 1)) % 3;
         break;
     case SET_CLAN:
-        if (!(pad->pressed & PAD_CROSS) || !account_signed_in())
+        if (!(pad->pressed & PAD_CROSS))
             break;
+        if (!account_signed_in()) {
+            app.acc_row = 0;
+            app.scr = SCREEN_ACCOUNT;
+            return;
+        }
         if (!account_clan()[0]) {
             entry_open(1);
         } else if (wall_ms() - app.clan_leave_armed < 3000) {
@@ -2955,7 +2964,7 @@ static void render_settings(void)
     case SET_OFFSET: hint = "positive if you hit late everywhere; a map's own offset is D-PAD left/right while paused"; break;
     case SET_SENS: hint = "how far a full stick tilt reaches; above 1 you can reach the edge before full tilt"; break;
     case SET_RESCAN: hint = "after copying maps over FTP"; break;
-    case SET_CLAN: hint = "type a tag to join, or a tag and a name to start one: CDN Cadence Crew"; break;
+    case SET_CLAN: hint = account_signed_in() ? "type a tag; then a name to start that clan, or nothing to join it" : "sign in to your account first"; break;
     case SET_DELETE: hint = "scores, replays and your clan place go too; asks for your password"; break;
     case SET_LOGS: hint = "keeps a log of what the game does on the console so reports can show what went wrong"; break;
     case SET_REPORT: hint = app.save_logs ? "sends what you write, the game's logs and settings to us; no passwords or keys"
@@ -2972,9 +2981,14 @@ static void render_settings(void)
     if (app.set_typing)
         kbd_render(&app.set_kbd);
     if (app.set_entering) {
-        static const char *const ask[] = {"", "clan tag (and a name to start one)", "current password", "new password", "password, to delete the account",
-                                          "what went wrong? what were you doing? (the logs go with it)"};
-        draw_text(GFX_W / 2, 120, 26, ui_hex(UI_YELLOW, 1), ALIGN_CENTRE, ask[app.set_entering]);
+        static const char *const ask[] = {"", "clan tag, 2 to 6 letters", "current password", "new password", "password, to delete the account",
+                                          "what went wrong? what were you doing? (the logs go with it)", ""};
+        char q[96];
+        if (app.set_entering == 6)
+            snprintf(q, sizeof(q), "a name starts clan [%s]; leave it empty to join it", app.set_entry_keep);
+        else
+            snprintf(q, sizeof(q), "%s", ask[app.set_entering]);
+        draw_text(GFX_W / 2, 120, 26, ui_hex(UI_YELLOW, 1), ALIGN_CENTRE, q);
         kbd_render(&app.set_entry_kbd);
     }
 }
@@ -3300,12 +3314,51 @@ static const char *const quick_lines[] = {
 };
 #define QUICK_COUNT (int)(sizeof(quick_lines) / sizeof(quick_lines[0]))
 
+static void mp_go(void)
+{
+    bool bancho = app.mp_kind == MP_BANCHO;
+    if (!bancho && account_signed_in())
+        snprintf(app.mp_user, sizeof(app.mp_user), "%s", account_name());
+    app.status[0] = 0;
+    mp_connect(app.mp_kind, bancho ? app.mp_bancho : app.mp_rooms_url, app.mp_user, app.mp_pass);
+    app.mp_on = true;
+    app.mp_sel = 0;
+    app.mp_round_seen = 0;
+    app.mp_map_wanted[0] = 0;
+    mp_snapshot(&app.mps);
+}
+
+static void mp_need_account(void)
+{
+    app.acc_for_mp = true;
+    app.acc_row = 0;
+    app.scr = SCREEN_ACCOUNT;
+}
+
 static void mp_open(void)
 {
-    if (!app.mp_on)
+    if (!app.mp_on) {
         mp_load_cfg();
+        if (app.mp_kind == MP_CADENCE) {
+            if (!account_signed_in()) {
+                mp_need_account();
+                return;
+            }
+            mp_go();
+        }
+    }
     app.mp_sel = 0;
     app.scr = SCREEN_MP;
+}
+
+/* rooms the lounge filter lets through, as indexes into s->rooms */
+static int mp_shown(const mp_state *s, int *idx)
+{
+    int n = 0;
+    for (int i = 0; i < s->nrooms; i++)
+        if (app.mp_filter == 0 || (app.mp_filter == 1) == !s->rooms[i].playing)
+            idx[n++] = i;
+    return n;
 }
 
 static void mp_report(bool failed, bool done)
@@ -3446,6 +3499,8 @@ static void mp_frame(const pad_state *pad)
         if (app.mp_cfg == 0 && (pad->nav_x || pad->pressed & PAD_CROSS)) {
             app.mp_kind = bancho ? MP_CADENCE : MP_BANCHO;
             mp_save_cfg();
+        } else if (pad->pressed & PAD_CROSS && app.mp_cfg == 2 && !bancho && account_signed_in()) {
+            snprintf(app.status, sizeof(app.status), "rooms use your account's name");
         } else if (pad->pressed & PAD_CROSS && app.mp_cfg >= 1 && app.mp_cfg <= 3) {
             char *field = app.mp_cfg == 1 ? (bancho ? app.mp_bancho : app.mp_rooms_url) : app.mp_cfg == 2 ? app.mp_user : app.mp_pass;
             size_t cap = app.mp_cfg == 1 ? (bancho ? sizeof(app.mp_bancho) : sizeof(app.mp_rooms_url))
@@ -3454,14 +3509,11 @@ static void mp_frame(const pad_state *pad)
         } else if (pad->pressed & PAD_CROSS && app.mp_cfg == 4) {
             if (bancho && (!app.mp_bancho[0] || !app.mp_pass[0])) {
                 snprintf(app.status, sizeof(app.status), "a bancho server needs its address and your password");
+            } else if (!bancho && !account_signed_in()) {
+                mp_need_account();
+                return;
             } else {
-                app.status[0] = 0;
-                mp_connect(app.mp_kind, bancho ? app.mp_bancho : app.mp_rooms_url, app.mp_user, app.mp_pass);
-                app.mp_on = true;
-                app.mp_sel = 0;
-                app.mp_round_seen = 0;
-                app.mp_map_wanted[0] = 0;
-                mp_snapshot(&app.mps);
+                mp_go();
             }
         }
         if (pad->pressed & PAD_CIRCLE)
@@ -3478,9 +3530,20 @@ static void mp_frame(const pad_state *pad)
     }
 
     if (!s->in_room) {
-        /* make a room, make a private one, then the open rooms */
-        int rows = 2 + s->nrooms;
-        app.mp_sel = (app.mp_sel + pad->nav_y + rows) % rows;
+        /* make a room, make a private one, then the rooms the filter shows */
+        int shown[MP_MAX_ROOMS];
+        int n = mp_shown(s, shown);
+        int rows = 2 + n;
+        if (app.mp_sel < 2 && pad->nav_x)
+            app.mp_sel = !app.mp_sel;
+        else
+            app.mp_sel = (app.mp_sel + pad->nav_y + rows) % rows;
+        if (app.mp_sel >= rows)
+            app.mp_sel = rows - 1;
+        if (pad->pressed & PAD_L2) {
+            app.mp_filter = (app.mp_filter + 1) % 3;
+            app.mp_sel = 0;
+        }
         if (pad->pressed & PAD_CROSS) {
             app.mp_ready = false;
             app.mp_pw[0] = 0;
@@ -3491,7 +3554,7 @@ static void mp_frame(const pad_state *pad)
             } else if (app.mp_sel == 1) {
                 mp_type(TYPE_NEW_PW, app.mp_pw, sizeof(app.mp_pw));
             } else {
-                const mp_room_brief *r = &s->rooms[app.mp_sel - 2];
+                const mp_room_brief *r = &s->rooms[shown[app.mp_sel - 2]];
                 app.mp_join_id = r->id;
                 if (r->locked)
                     mp_type(TYPE_JOIN_PW, app.mp_pw, sizeof(app.mp_pw));
@@ -3638,12 +3701,17 @@ static void render_mp(void)
         ui_round_rect(px, 130, pw, 640, 12, ui_hex(0x302E39, 0.97f));
         draw_text(px + 40, 160, 34, gfx_rgba(1, 1, 1, 1), ALIGN_LEFT, "server");
         draw_text(px + 40, 204, 20, gfx_rgba(1, 1, 1, 0.55f), ALIGN_LEFT,
-                  bancho ? "your account on that server; the password stays on this console" : "rooms run by ProjectCadence, no account needed");
+                  bancho                ? "your account on that server; the password stays on this console"
+                  : account_signed_in() ? "rooms run by ProjectCadence, under your account"
+                                        : "rooms run by ProjectCadence; connecting asks you to sign in");
         const char *labels[4] = {"server", bancho ? "bancho address" : "room server", "name", "password"};
         char vals[4][170];
         snprintf(vals[0], sizeof(vals[0]), "%s", bancho ? "bancho server (bancho.py)" : "ProjectCadence rooms");
         snprintf(vals[1], sizeof(vals[1]), "%s", bancho ? (app.mp_bancho[0] ? app.mp_bancho : "e.g. example.com") : app.mp_rooms_url);
-        snprintf(vals[2], sizeof(vals[2]), "%s", app.mp_user);
+        if (!bancho && account_signed_in())
+            snprintf(vals[2], sizeof(vals[2]), "%s (your account)", account_name());
+        else
+            snprintf(vals[2], sizeof(vals[2]), "%s", app.mp_user);
         size_t pl = strlen(app.mp_pass);
         memset(vals[3], '*', pl < 20 ? pl : 20);
         vals[3][pl < 20 ? pl : 20] = 0;
@@ -3674,30 +3742,53 @@ static void render_mp(void)
         snprintf(buf, sizeof(buf), "%s as %s  -  %d online", bancho ? app.mp_bancho : "ProjectCadence rooms", app.mp_user, s->online);
     else
         snprintf(buf, sizeof(buf), "%s as %s", bancho ? app.mp_bancho : "ProjectCadence rooms", app.mp_user);
-    draw_text(GFX_W - 40, 46, 18, gfx_rgba(1, 1, 1, 0.5f), ALIGN_RIGHT, buf);
+    if (s->in_room)
+        draw_text(GFX_W - 40, 46, 18, gfx_rgba(1, 1, 1, 0.5f), ALIGN_RIGHT, buf);
 
     if (!s->in_room) {
-        /* the lounge: one wide card per room, create buttons top left */
-        ui_crumb(40, 40, 30, "multiplayer", "lounge", ui_hex(UI_YELLOW, 1));
-        const float cx = 225, cw = 1470, ch = 106, gap = 10;
+        /* the lounge: header, a strip with the create buttons and the
+         * status filter, then one wide card per room */
+        int shown[MP_MAX_ROOMS];
+        int n = mp_shown(s, shown);
+        ui_header("multiplayer", "lounge", ui_hex(0xCC66FF, 1));
+        draw_text(GFX_W - 40, 38, 18, gfx_rgba(1, 1, 1, 0.5f), ALIGN_RIGHT, buf);
+        draw_rect(0, 96, GFX_W, 84, ui_plum(0.1f, 0.95f));
         for (int b = 0; b < 2; b++) {
             bool on = app.mp_sel == b;
-            float bx = 40 + b * 290;
+            float bx = 40 + b * 250, bw = 230;
+            uint32_t c = b == 0 ? ui_hex(0x66CC44, 1) : ui_hex(0x5E3FBA, 1);
             if (on)
-                ui_round_rect(bx - 3, 97, 276, 76, 10, gfx_rgba(1, 1, 1, 0.3f));
-            ui_round_rect(bx, 100, 270, 70, 8, on ? ui_mix(ui_hex(0x5E3FBA, 1), gfx_rgba(1, 1, 1, 1), 0.2f) : ui_hex(0x5E3FBA, 1));
-            draw_text(bx + 135, 122, 21, gfx_rgba(1, 1, 1, 1), ALIGN_CENTRE, b == 0 ? "create room" : "create private room");
+                ui_round_rect(bx - 3, 113, bw + 6, 56, 10, gfx_rgba(1, 1, 1, 0.5f));
+            ui_round_rect(bx, 116, bw, 50, 8, on ? ui_mix(c, gfx_rgba(1, 1, 1, 1), 0.2f) : c);
+            draw_text(bx + bw / 2, 129, 20, gfx_rgba(1, 1, 1, 1), ALIGN_CENTRE, b == 0 ? "create room" : "private room");
+        }
+        {
+            static const char *const fl[3] = {"all", "open", "playing"};
+            float fx = GFX_W - 40;
+            draw_text(fx, 160, 13, gfx_rgba(1, 1, 1, 0.4f), ALIGN_RIGHT, "L2 status");
+            for (int f = 2; f >= 0; f--) {
+                bool on = app.mp_filter == f;
+                float w = draw_text_width(20, fl[f]);
+                draw_text(fx, 124, 20, on ? ui_hex(0xCC66FF, 1) : gfx_rgba(1, 1, 1, 0.6f), ALIGN_RIGHT, fl[f]);
+                if (on)
+                    ui_round_rect(fx - w, 150, w, 4, 2, ui_hex(0xCC66FF, 1));
+                fx -= w + 36;
+            }
+            snprintf(buf, sizeof(buf), "%d %s", n, n == 1 ? "room" : "rooms");
+            draw_text(fx - 20, 126, 18, gfx_rgba(1, 1, 1, 0.45f), ALIGN_RIGHT, buf);
         }
 
+        const float cx = 40, cw = GFX_W - 80, ch = 106, gap = 10;
         static float scroll;
         float want = app.mp_sel >= 2 ? (app.mp_sel - 2) * (ch + gap) - 3 * (ch + gap) : 0;
         scroll = ui_approach(scroll, want < 0 ? 0 : want, 0.25f);
-        for (int i = 0; i < s->nrooms; i++) {
+        for (int k = 0; k < n; k++) {
+            int i = shown[k];
             const mp_room_brief *r = &s->rooms[i];
-            float y = 200 + i * (ch + gap) - scroll;
+            float y = 200 + k * (ch + gap) - scroll;
             if (y < 190 || y + ch > GFX_H - 90)
                 continue;
-            bool on = app.mp_sel == i + 2;
+            bool on = app.mp_sel == k + 2;
             uint32_t state = r->playing ? 0x8866EE : r->locked ? UI_PINK : 0xB3FF66;
             if (on)
                 ui_round_rect(cx - 3, y - 3, cw + 6, ch + 6, 13, gfx_rgba(1, 1, 1, 0.85f));
@@ -3722,11 +3813,12 @@ static void render_mp(void)
             ui_round_rect(cx + cw - ww - 24, y + ch / 2 - 21, ww, 42, 21, gfx_rgba(0, 0, 0, 0.45f));
             draw_text(cx + cw - 24 - ww / 2, y + ch / 2 - 11, 17, gfx_rgba(1, 1, 1, 0.9f), ALIGN_CENTRE, buf);
         }
-        if (s->nrooms == 0)
-            draw_text(GFX_W / 2, 420, 26, gfx_rgba(1, 1, 1, 0.5f), ALIGN_CENTRE, "no rooms open yet: make one");
+        if (n == 0)
+            draw_text(GFX_W / 2, 420, 26, gfx_rgba(1, 1, 1, 0.5f), ALIGN_CENTRE,
+                      s->nrooms ? "no rooms match the filter" : "no rooms open yet: make one");
         if (s->error[0])
             draw_text(cx, GFX_H - 130, 22, ui_hex(0xFF6666, 1), ALIGN_LEFT, s->error);
-        ui_footer("CROSS join / create", "CIRCLE");
+        ui_footer("CROSS join / create   L2 status   TRIANGLE refresh", "CIRCLE");
         return;
     }
 
@@ -3955,8 +4047,19 @@ static void account_frame(const pad_state *pad)
     /* signed in: the password has done its job */
     if (account_state(NULL, 0) == ACC_OK && app.acc_pass[0])
         memset(app.acc_pass, 0, sizeof(app.acc_pass));
-    if (pad->pressed & PAD_CIRCLE)
-        app.scr = setup_active ? SCREEN_SETUP : SCREEN_SETTINGS;
+    if (app.acc_for_mp && account_signed_in()) {
+        app.acc_for_mp = false;
+        mp_open();
+        return;
+    }
+    if (pad->pressed & PAD_CIRCLE) {
+        if (app.acc_for_mp) {
+            app.acc_for_mp = false;
+            menu_enter();
+        } else {
+            app.scr = setup_active ? SCREEN_SETUP : SCREEN_SETTINGS;
+        }
+    }
 }
 
 static void render_account(void)
@@ -3971,9 +4074,12 @@ static void render_account(void)
     draw_text(GFX_W / 2, py + 34, 34, gfx_rgba(1, 1, 1, 1), ALIGN_CENTRE, account_signed_in() ? "signed in" : "account");
     if (account_signed_in())
         snprintf(buf, sizeof(buf), "as %s: your best scores go to the global board", account_name());
+    else if (app.acc_for_mp)
+        snprintf(buf, sizeof(buf), "ProjectCadence rooms need an account: sign in, or make one");
     else
         snprintf(buf, sizeof(buf), "puts your scores on the global board and your name in rooms");
-    draw_text(GFX_W / 2, py + 84, 19, gfx_rgba(1, 1, 1, 0.55f), ALIGN_CENTRE, buf);
+    draw_text(GFX_W / 2, py + 84, 19, app.acc_for_mp && !account_signed_in() ? ui_hex(UI_YELLOW, 1) : gfx_rgba(1, 1, 1, 0.55f),
+              ALIGN_CENTRE, buf);
 
     char stars[24];
     size_t n = strlen(app.acc_pass);
