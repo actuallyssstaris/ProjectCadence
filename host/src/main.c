@@ -324,6 +324,20 @@ static struct {
 } toasts[4];
 static int ntoasts;
 
+int sceSystemServiceLaunchWebBrowser(const char *uri, void *param);
+static void toast(const char *fmt, ...);
+
+/* the console's own browser, over the game; the game keeps running behind it */
+static void open_browser(const char *url)
+{
+    if (!url || strncmp(url, "http", 4))
+        return;
+    int r = sceSystemServiceLaunchWebBrowser(url, NULL);
+    LOG("browser %s -> 0x%x", url, r);
+    if (r < 0)
+        toast("couldn't open the browser");
+}
+
 static void toast(const char *fmt, ...)
 {
     if (ntoasts == 4) {
@@ -4812,6 +4826,7 @@ int main(void)
     restore_selection();
     mp_load_cfg();
     account_init(CADENCE_ROOMS);
+    web_init(CADENCE_ROOMS);
     LOG("ProjectCadence %s: %d difficulties, skin %s, %s look, mode %d, mods %d, offset %d ms, %s, osu! API %s", CADENCE_VERSION,
         app.all.count, skins_active(), app.simple_ui ? "simplified" : "lazer", app.mode_pick, app.mods, app.offset_ms,
         account_signed_in() ? "signed in" : "not signed in", online_enabled() ? "on" : "off");

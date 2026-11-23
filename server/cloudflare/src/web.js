@@ -41,10 +41,17 @@ const PAGE = `<!doctype html>
   button.plain { background: var(--row); }
   form.col { flex-direction: column; max-width: 360px; }
   .err { color: #ff7777; min-height: 1.5em; }
+  .doc h1, .doc h2, .doc h3 { margin: 18px 0 8px; }
+  .doc h1:first-child { margin-top: 0; }
+  .doc code { background: var(--row); padding: 1px 5px; border-radius: 4px; }
+  .doc ul { padding-left: 22px; }
+  .doc a { color: var(--blue); }
+  textarea { width: 100%; min-height: 360px; background: var(--row); border: 0; color: var(--text); padding: 10px; border-radius: 6px; font: 14px/1.5 ui-monospace, monospace; }
+  select { background: var(--row); border: 0; color: var(--text); padding: 8px 10px; border-radius: 6px; font: inherit; }
 </style>
 </head>
 <body>
-<header><b>ProjectCadence</b><a href="#/players">players</a><a href="#/clans">clans</a><a href="#/account" id="acct" style="margin-left:auto">sign in</a></header>
+<header><b>ProjectCadence</b><a href="#/players">players</a><a href="#/clans">clans</a><a href="#/news">news</a><a href="#/wiki">wiki</a><a href="#/changelog">changelog</a><a href="#/account" id="acct" style="margin-left:auto">sign in</a></header>
 <main id="app"></main>
 <script>
 const modes = ["osu!", "taiko", "catch", "mania"];
@@ -136,6 +143,8 @@ async function account() {
   if (me.admin) {
     html += '<div class="card"><h3 style="margin-top:0">admin</h3><form id="cmd"><input name="c" placeholder="!restrict name   !silence name 10   !approve name   !unrestrict name">' +
       '<button>run</button></form><div class="muted" id="said"></div><h3>scores waiting for a look</h3><div id="held" class="muted">loading...</div></div>' +
+      '<div class="card"><h3 style="margin-top:0">write</h3><p><a class="u" href="#/edit/news">a news post</a> · <a class="u" href="#/edit/wiki">a wiki page</a> · ' +
+      '<a class="u" href="#/edit/changelog">a changelog entry</a></p></div>' +
       '<div class="card"><h3 style="margin-top:0">problem reports <a class="u muted" href="#" id="rtoggle" style="font-size:13px">show closed</a></h3><div id="reports" class="muted">loading...</div></div>';
   }
   app.innerHTML = html;
@@ -183,6 +192,107 @@ async function account() {
   reports();
 }
 
+/* written pages: news, the wiki and the changelog, in a small markdown */
+const NL = String.fromCharCode(10);
+const href = (h) => (h.startsWith("/wiki/") ? "#" + h : /^(https?:|#|\\/)/.test(h) ? h : "#");
+function md(src) {
+  const inline = (t) =>
+    esc(t)
+      .replace(/!\\[([^\\]]*)\\]\\(([^)\\s]+)\\)/g, (m, alt, src) => '<img alt="' + alt + '" src="' + href(src) + '" style="max-width:100%">')
+      .replace(/\\[([^\\]]+)\\]\\(([^)\\s]+)\\)/g, (m, text, to) => '<a href="' + href(to) + '">' + text + "</a>")
+      .replace(/\\*\\*([^*]+)\\*\\*/g, "<b>$1</b>")
+      .replace(/\\*([^*]+)\\*/g, "<i>$1</i>")
+      .replace(/\\x60([^\\x60]+)\\x60/g, "<code>$1</code>");
+  let out = "", para = [], list = false;
+  const flush = () => {
+    if (para.length) out += "<p>" + inline(para.join(" ")) + "</p>";
+    para = [];
+    if (list) out += "</ul>";
+    list = false;
+  };
+  for (const raw of String(src || "").split(NL)) {
+    const l = raw.trimEnd();
+    const h = /^(#{1,3})\\s+(.*)/.exec(l);
+    const li = /^\\s*[-*]\\s+(.*)/.exec(l);
+    if (h) { flush(); out += "<h" + (h[1].length + 1) + ">" + inline(h[2]) + "</h" + (h[1].length + 1) + ">"; }
+    else if (li) { if (para.length) flush(); if (!list) out += "<ul>"; list = true; out += "<li>" + inline(li[1]) + "</li>"; }
+    else if (!l.trim()) flush();
+    else { if (list) flush(); para.push(l.trim()); }
+  }
+  flush();
+  return out;
+}
+
+const kindName = { news: "news", wiki: "wiki", changelog: "changelog" };
+
+async function posts(kind) {
+  const me = await whoami();
+  const write = me && me.admin ? '<p><a class="u" href="#/edit/' + kind + '">write ' + (kind === "news" ? "a news post" : "an entry") + "</a></p>" : "";
+  if (kind === "changelog") {
+    const r = await fetch("/api/post?kind=changelog");
+    const d = r.ok ? await r.json() : null;
+    app.innerHTML = write + (d ? '<div class="card doc">' + md(d.body) + "</div>" : '<p class="muted">nothing in the changelog yet</p>');
+    return;
+  }
+  const d = await get("/api/posts?kind=" + kind);
+  app.innerHTML = write + (d.news_posts.length ? d.news_posts.map((p) =>
+    '<a class="u" href="#/' + kind + "/" + encodeURIComponent(p.slug) + '"><div class="card"><h3 style="margin:0 0 4px">' + esc(p.title) +
+    '</h3><div class="muted">' + esc(p.published_at) + " · " + esc(p.author) + "</div><div>" + esc(p.preview) + "</div></div></a>").join("")
+    : '<p class="muted">no news yet</p>');
+}
+
+async function postPage(kind, slug) {
+  const me = await whoami();
+  const r = await fetch("/api/post?kind=" + kind + "&slug=" + encodeURIComponent(slug));
+  const admin = me && me.admin;
+  if (!r.ok) {
+    app.innerHTML = '<p class="muted">no ' + kindName[kind] + " page called " + esc(slug) + " yet</p>" +
+      (admin ? '<p><a class="u" href="#/edit/' + kind + "/" + encodeURIComponent(slug) + '">write it</a></p>' : "");
+    return;
+  }
+  const p = await r.json();
+  app.innerHTML = '<div class="card doc"><h1>' + esc(p.title) + '</h1><div class="muted">' + esc(p.author) + " · " +
+    new Date(p.created).toLocaleDateString() + (p.updated > p.created + 60000 ? " · edited " + new Date(p.updated).toLocaleDateString() : "") +
+    "</div>" + md(p.body) + "</div>" +
+    (admin ? '<p><a class="u" href="#/edit/' + kind + "/" + encodeURIComponent(p.slug) + '">edit</a> · <a class="u" href="#" id="del">delete</a></p>' : "") +
+    (kind === "wiki" && slug !== "main" ? '<p><a class="u" href="#/wiki">wiki main page</a></p>' : "");
+  const del = document.getElementById("del");
+  if (del) del.onclick = async (e) => {
+    e.preventDefault();
+    if (!confirm("delete " + p.title + "?")) return;
+    await post("/api/admin/post/delete", { session: session(), kind, slug: p.slug });
+    location.hash = "#/" + kind;
+  };
+}
+
+async function editor(kind, slug) {
+  const me = await whoami();
+  if (!me || !me.admin) { app.innerHTML = '<p class="muted">only admins can write here</p>'; return; }
+  let p = { title: "", slug: slug || "", body: "" };
+  if (slug) {
+    const r = await fetch("/api/post?kind=" + kind + "&slug=" + encodeURIComponent(slug));
+    if (r.ok) p = await r.json();
+  }
+  app.innerHTML = '<div class="card"><form class="col" id="ed" style="max-width:none">' +
+    '<select name="k">' + Object.keys(kindName).map((k) => '<option value="' + k + '"' + (k === kind ? " selected" : "") + ">" + k + "</option>").join("") + "</select>" +
+    '<input name="t" placeholder="title" value="' + esc(p.title) + '">' +
+    '<input name="s" placeholder="address (made from the title if empty; the wiki front page is main)" value="' + esc(p.slug) + '">' +
+    '<textarea name="b" placeholder="# headings, **bold**, *italic*, - lists, [text](https://link) and [other page](/wiki/page_name)">' + esc(p.body) + "</textarea>" +
+    '<div><button>publish</button> <button class="plain" type="button" id="pv">preview</button></div><div class="err" id="eed"></div></form></div><div class="card doc" id="prev" style="display:none"></div>';
+  const f = document.getElementById("ed");
+  document.getElementById("pv").onclick = () => {
+    const box = document.getElementById("prev");
+    box.innerHTML = "<h1>" + esc(f.t.value) + "</h1>" + md(f.b.value);
+    box.style.display = "block";
+  };
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    const r = await post("/api/admin/post", { session: session(), kind: f.k.value, slug: f.s.value, title: f.t.value, body: f.b.value });
+    if (!r.ok) { document.getElementById("eed").textContent = r.error || "that didn't save"; return; }
+    location.hash = r.kind === "changelog" ? "#/changelog" : "#/" + r.kind + "/" + encodeURIComponent(r.slug);
+  };
+}
+
 /* a stream overlay for OBS: #/overlay/<room id>, transparent, refreshes itself */
 let overlayTimer = 0;
 async function overlay(id) {
@@ -213,6 +323,9 @@ function route() {
   for (const l of document.querySelectorAll("header a")) l.className = l.getAttribute("href") === "#/" + (page || "players") ? "on" : "";
   if (page === "overlay" && a) return overlay(Number(a));
   if (page === "account") return account();
+  if (page === "edit") return editor(a || "news", a && b ? decodeURIComponent(b) : "");
+  if (page === "news" || page === "wiki") return a || page === "wiki" ? postPage(page, a ? decodeURIComponent(a) : "main") : posts("news");
+  if (page === "changelog") return posts("changelog");
   if (page === "u" && a) return profile(decodeURIComponent(a), Number(b) || 0);
   if (page === "clans") return clans(Number(a) || 0);
   return players(Number(a) || 0);

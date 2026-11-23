@@ -1297,25 +1297,32 @@ static void render_setinfo(void)
     ui_footer("UP / DOWN  scroll the comments", "CIRCLE");
 }
 
-/* ---- news, changelog and the wiki: one reader with three tabs ---- */
+/* ---- news, changelog and the wiki: one reader with three tabs ----
+ * News and the wiki are ours first (written on the website) with osu!'s a
+ * press away; links to the web and TRIANGLE open the console's browser. */
 
 enum { RD_NEWS, RD_CHANGELOG, RD_WIKI };
-static int rd_tab, rd_sel;
+static int rd_tab, rd_sel, rd_link;
+static int rd_src[3];     /* WEB_OURS / WEB_OSU, per tab */
+static bool rd_post;      /* news: reading one post rather than the list */
 static float rd_scroll;
-static char rd_history[8][96];
+static char rd_history[8][160];
 static int rd_depth;
 static screen rd_return = SCREEN_MENU;
 
 static void reader_load(void)
 {
     rd_scroll = 0;
-    rd_sel = 0;
-    if (rd_tab == RD_NEWS)
-        web_news_get();
-    else if (rd_tab == RD_CHANGELOG)
+    rd_link = 0;
+    if (rd_tab == RD_NEWS) {
+        rd_post = false;
+        rd_sel = 0;
+        web_news_get(rd_src[RD_NEWS]);
+    } else if (rd_tab == RD_CHANGELOG) {
         web_changelog_get();
-    else
-        web_wiki_get(rd_depth ? rd_history[rd_depth - 1] : "Main_page");
+    } else {
+        web_wiki_get(rd_src[RD_WIKI], rd_depth ? rd_history[rd_depth - 1] : rd_src[RD_WIKI] == WEB_OSU ? "Main_page" : "main");
+    }
 }
 
 static void reader_open(screen back)
@@ -1326,39 +1333,108 @@ static void reader_open(screen back)
     app.scr = SCREEN_READER;
 }
 
+/* a link on the page: another wiki page here, the web in the browser */
+static void reader_follow(const char *to)
+{
+    if (!strncmp(to, "http", 4)) {
+        open_browser(to);
+        return;
+    }
+    if (rd_tab != RD_WIKI) {
+        rd_tab = RD_WIKI;
+        rd_depth = 0;
+    }
+    if (rd_depth < 8) {
+        snprintf(rd_history[rd_depth++], sizeof(rd_history[0]), "%s", to);
+        reader_load();
+    }
+}
+
 static void reader_frame(const pad_state *pad)
 {
     if (pad->pressed & (PAD_L1 | PAD_R1)) {
         rd_tab = (rd_tab + (pad->pressed & PAD_R1 ? 1 : 2)) % 3;
+        rd_depth = 0;
         reader_load();
         return;
     }
-    if (rd_tab == RD_NEWS) {
-        static web_news n;
-        web_news_read(&n);
+    if (pad->pressed & PAD_L2 && rd_tab != RD_CHANGELOG) {
+        rd_src[rd_tab] = !rd_src[rd_tab];
+        rd_depth = 0;
+        reader_load();
+        return;
+    }
+    static web_news n;
+    static web_page pg;
+    web_news_read(&n);
+    web_page_read(&pg);
+    bool list = rd_tab == RD_NEWS && !rd_post;
+    if (list) {
         if (n.count)
             rd_sel = (rd_sel + pad->nav_y + n.count) % n.count;
+        if (pad->pressed & (PAD_CROSS | PAD_TRIANGLE) && rd_sel < n.count) {
+            /* ours read here; osu!'s are web pages */
+            if (n.src == WEB_OURS && pad->pressed & PAD_CROSS) {
+                rd_post = true;
+                rd_scroll = 0;
+                rd_link = 0;
+                web_post_get(n.post[rd_sel].slug);
+            } else {
+                char url[256];
+                if (n.src == WEB_OURS)
+                    snprintf(url, sizeof(url), "%s/#/news/%s", CADENCE_ROOMS, n.post[rd_sel].slug);
+                else
+                    snprintf(url, sizeof(url), "https://osu.ppy.sh/home/news/%s", n.post[rd_sel].slug);
+                open_browser(url);
+            }
+        }
     } else {
-        static web_page pg;
-        web_page_read(&pg);
         rd_scroll = clampf(rd_scroll + pad->nav_y * 3, 0, pg.count > 10 ? pg.count - 10 : 0);
-        /* the wiki's links, picked with left / right and followed with CROSS */
-        if (rd_tab == RD_WIKI && pg.nlinks) {
+        if (pg.nlinks) {
             if (pad->nav_x)
-                rd_sel = (rd_sel + pad->nav_x + pg.nlinks) % pg.nlinks;
-            if (pad->pressed & PAD_CROSS && rd_depth < 8) {
-                snprintf(rd_history[rd_depth++], sizeof(rd_history[0]), "%s", pg.links[rd_sel % pg.nlinks]);
-                reader_load();
+                rd_link = (rd_link + pad->nav_x + pg.nlinks) % pg.nlinks;
+            if (pad->pressed & PAD_CROSS) {
+                reader_follow(pg.links[rd_link % pg.nlinks]);
                 return;
             }
         }
+        if (pad->pressed & PAD_TRIANGLE && pg.state == WEB_READY)
+            open_browser(pg.url);
     }
     if (pad->pressed & PAD_CIRCLE) {
-        if (rd_tab == RD_WIKI && rd_depth > 0) {
+        if (rd_tab == RD_NEWS && rd_post) {
+            rd_post = false;
+        } else if (rd_tab == RD_WIKI && rd_depth > 0) {
             rd_depth--;
             reader_load();
         } else {
             app.scr = rd_return;
+        }
+    }
+}
+
+static void reader_lines(const web_page *pg, float x, float y, float w)
+{
+    if (pg->state != WEB_READY) {
+        const char *why = pg->state == WEB_LOADING ? "loading..."
+                        : rd_tab == RD_WIKI && rd_src[RD_WIKI] == WEB_OURS ? "nothing written here yet; L2 shows the osu! wiki"
+                                                                             : "couldn't get that page";
+        draw_text(GFX_W / 2, 400, 24, gfx_rgba(1, 1, 1, 0.6f), ALIGN_CENTRE, why);
+        return;
+    }
+    (void)w;
+    for (int i = (int)rd_scroll; i < pg->count && y < GFX_H - 150; i++, y += 30) {
+        const char *l = pg->line[i];
+        int heading = 0;
+        while (l[heading] == '#')
+            heading++;
+        if (heading) {
+            y += 8;
+            draw_text(x, y, 28 - heading * 2, heading == 1 ? gfx_rgba(1, 1, 1, 1) : ui_hex(0xFF66AA, 1), ALIGN_LEFT,
+                      l + heading + (l[heading] == ' '));
+            y += 8;
+        } else {
+            draw_text(x, y, 19, gfx_rgba(1, 1, 1, 0.85f), ALIGN_LEFT, l);
         }
     }
 }
@@ -1370,24 +1446,43 @@ static void render_reader(void)
     const float px = 144, pw = GFX_W - 2 * px;
     draw_rect(px, 0, pw, GFX_H, ui_hex(0x1F1D24, 0.98f));
     static const char *const tabs[3] = {"news", "changelog", "wiki"};
-    ui_header(tabs[rd_tab], rd_tab == RD_NEWS ? "osu!" : rd_tab == RD_CHANGELOG ? "ProjectCadence" : "osu! wiki", ui_hex(0xFF66AA, 1));
+    bool ours = rd_tab == RD_CHANGELOG || rd_src[rd_tab] == WEB_OURS;
+    ui_header(tabs[rd_tab], ours ? "ProjectCadence" : rd_tab == RD_WIKI ? "osu! wiki" : "osu!", ui_hex(0xFF66AA, 1));
+    /* tabs on the left, where it comes from on the right */
+    draw_rect(px, 96, pw, 74, ui_hex(0x2A2733, 1));
     float tx = px + 50;
     for (int i = 0; i < 3; i++) {
-        float w = draw_text(tx, 122, 22, gfx_rgba(1, 1, 1, i == rd_tab ? 1 : 0.5f), ALIGN_LEFT, tabs[i]);
+        float w = draw_text(tx, 118, 22, gfx_rgba(1, 1, 1, i == rd_tab ? 1 : 0.5f), ALIGN_LEFT, tabs[i]);
         if (i == rd_tab)
-            ui_round_rect(tx, 154, w, 4, 2, ui_hex(0xFF66AA, 1));
+            ui_round_rect(tx, 152, w, 4, 2, ui_hex(0xFF66AA, 1));
         tx += w + 40;
     }
-    float x = px + 50, y = 190;
-    if (rd_tab == RD_NEWS) {
-        static web_news n;
-        web_news_read(&n);
+    if (rd_tab != RD_CHANGELOG) {
+        float sx = px + pw - 40;
+        for (int i = 1; i >= 0; i--) {
+            bool on = rd_src[rd_tab] == i;
+            const char *name = i == WEB_OURS ? "ProjectCadence" : "osu!";
+            float w = draw_text(sx, 120, 19, on ? ui_hex(0xFF66AA, 1) : gfx_rgba(1, 1, 1, 0.5f), ALIGN_RIGHT, name);
+            sx -= w + 28;
+        }
+        draw_text(sx, 122, 14, gfx_rgba(1, 1, 1, 0.4f), ALIGN_RIGHT, "L2");
+    }
+    float x = px + 50, y = 196;
+    static web_news n;
+    static web_page pg;
+    web_news_read(&n);
+    web_page_read(&pg);
+    if (rd_tab == RD_NEWS && !rd_post) {
         if (n.state != WEB_READY)
             draw_text(GFX_W / 2, 400, 24, gfx_rgba(1, 1, 1, 0.6f), ALIGN_CENTRE, n.state == WEB_LOADING ? "loading..." : "couldn't get the news");
+        else if (!n.count)
+            draw_text(GFX_W / 2, 400, 24, gfx_rgba(1, 1, 1, 0.6f), ALIGN_CENTRE, "no news yet; L2 shows osu!'s");
         int first = rd_sel > 5 ? rd_sel - 5 : 0;
         for (int i = first; i < n.count && y < GFX_H - 150; i++, y += 120) {
             bool on = i == rd_sel;
             ui_round_rect(x - 16, y - 10, pw - 70, 108, 10, on ? ui_hex(0x3A3546, 1) : ui_hex(0x2A2733, 1));
+            if (on)
+                ui_round_rect(x - 16, y - 10, 6, 108, 3, ui_hex(0xFF66AA, 1));
             snprintf(buf, sizeof(buf), "%s", n.post[i].title);
             ui_fit(buf, 24, pw - 120);
             draw_text(x, y, 24, gfx_rgba(1, 1, 1, 1), ALIGN_LEFT, buf);
@@ -1397,34 +1492,20 @@ static void render_reader(void)
             ui_fit(buf, 18, pw - 120);
             draw_text(x, y + 62, 18, gfx_rgba(1, 1, 1, 0.8f), ALIGN_LEFT, buf);
         }
-        ui_footer("L1 / R1  news, changelog, wiki     UP / DOWN  posts", "CIRCLE");
+        ui_footer(n.src == WEB_OURS ? "CROSS read   TRIANGLE in the browser   L1 / R1 tabs   L2 osu! news"
+                                    : "CROSS / TRIANGLE open in the browser   L1 / R1 tabs   L2 our news",
+                  "CIRCLE");
         return;
     }
-    static web_page pg;
-    web_page_read(&pg);
-    if (pg.state != WEB_READY) {
-        draw_text(GFX_W / 2, 400, 24, gfx_rgba(1, 1, 1, 0.6f), ALIGN_CENTRE, pg.state == WEB_LOADING ? "loading..." : "couldn't get that page");
-    } else {
-        for (int i = (int)rd_scroll; i < pg.count && y < GFX_H - 150; i++, y += 30) {
-            const char *l = pg.line[i];
-            int heading = 0;
-            while (l[heading] == '#')
-                heading++;
-            if (heading) {
-                y += 8;
-                draw_text(x, y, 26 - heading * 2, ui_hex(UI_YELLOW, 1), ALIGN_LEFT, l + heading + (l[heading] == ' '));
-                y += 6;
-            } else {
-                draw_text(x, y, 19, gfx_rgba(1, 1, 1, 0.85f), ALIGN_LEFT, l);
-            }
-        }
+    reader_lines(&pg, x, y, pw - 100);
+    if (pg.state == WEB_READY && pg.nlinks) {
+        const char *l = pg.links[rd_link % pg.nlinks];
+        snprintf(buf, sizeof(buf), "%s %d/%d:  %.90s", strncmp(l, "http", 4) ? "page" : "web", rd_link % pg.nlinks + 1, pg.nlinks, l);
+        ui_fit(buf, 17, pw - 100);
+        draw_text(px + 50, GFX_H - 112, 17, ui_hex(0x66CCFF, 1), ALIGN_LEFT, buf);
     }
-    if (rd_tab == RD_WIKI && pg.nlinks) {
-        snprintf(buf, sizeof(buf), "link %d/%d:  %.80s", rd_sel % pg.nlinks + 1, pg.nlinks, pg.links[rd_sel % pg.nlinks]);
-        draw_text(px + pw - 40, 126, 18, ui_hex(0x66CCFF, 1), ALIGN_RIGHT, buf);
-    }
-    ui_footer(rd_tab == RD_WIKI ? "L1 / R1  tabs     UP / DOWN  scroll     LEFT / RIGHT  pick a link     CROSS  open it"
-                                : "L1 / R1  news, changelog, wiki     UP / DOWN  scroll",
+    ui_footer(pg.nlinks ? "UP / DOWN scroll   LEFT / RIGHT pick a link   CROSS open it   TRIANGLE this page in the browser"
+                        : "UP / DOWN scroll   TRIANGLE this page in the browser   L1 / R1 tabs",
               "CIRCLE");
 }
 

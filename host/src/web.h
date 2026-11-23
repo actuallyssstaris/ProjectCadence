@@ -62,9 +62,13 @@ void web_set_read(web_set *out);
 typedef struct {
     int state;
     int count;
+    int src;            /* WEB_OURS or WEB_OSU */
     struct { char title[128], author[48], date[12], preview[300], slug[96]; } post[WEB_NEWS];
 } web_news;
-void web_news_get(void);
+enum { WEB_OURS, WEB_OSU };
+/* where our own news, wiki and changelog live */
+void web_init(const char *server);
+void web_news_get(int src);
 void web_news_read(web_news *out);
 
 /* a wiki page as plain lines; path like "Main_page" or "Game_mode/osu!" */
@@ -74,11 +78,14 @@ typedef struct {
     char path[128];
     int count;
     char line[WEB_LINES][160];
-    char links[40][96]; /* the pages it links to, in order */
+    char links[40][160]; /* what it links to, in order: wiki page names, or full web addresses */
     int nlinks;
+    char url[256];       /* the same page in a browser */
 } web_page;
-void web_wiki_get(const char *path);
-/* our own release notes, newest first, from GitHub */
+void web_wiki_get(int src, const char *path);
+/* one of our news posts */
+void web_post_get(const char *slug);
+/* our changelog; GitHub's release notes until we've written one */
 void web_changelog_get(void);
 void web_page_read(web_page *out);
 

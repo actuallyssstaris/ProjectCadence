@@ -197,6 +197,20 @@ export async function adminCommand(env, user, text) {
   return null;
 }
 
+/* ---------- posts ---------- */
+
+const KINDS = new Set(["news", "wiki", "changelog"]);
+const slugOf = (s) =>
+  String(s).toLowerCase().trim().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 80);
+// markdown to a line of text for previews
+const plain = (md) =>
+  String(md)
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, "")
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/[#*`>_]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+
 /* ---------- the calls ---------- */
 
 export async function accounts(request, env, url) {
@@ -246,6 +260,59 @@ export async function accounts(request, env, url) {
           cut(body.info, 4000), cut(body.log, 120000), cut(body.prev_log, 120000), body.crashed ? 1 : 0)
         .run();
       return reply({ ok: true, id: r.meta.last_row_id });
+    }
+    case "/api/posts": {
+      // the game reads these the way it reads osu!'s news: news_posts with a preview
+      const kind = KINDS.has(q("kind")) ? q("kind") : "news";
+      const rows = (
+        await env.DB.prepare("SELECT slug, title, author, created, substr(body, 1, 400) AS body FROM posts WHERE kind = ? ORDER BY created DESC LIMIT 50")
+          .bind(kind)
+          .all()
+      ).results;
+      return reply({
+        news_posts: rows.map((r) => ({
+          slug: r.slug, title: r.title, author: r.author, created: r.created,
+          published_at: new Date(r.created).toISOString().slice(0, 10), preview: plain(r.body).slice(0, 280),
+        })),
+      });
+    }
+    case "/api/post": {
+      const kind = KINDS.has(q("kind")) ? q("kind") : "news";
+      if (kind === "changelog" && !q("slug")) {
+        // the whole changelog as one page, newest first
+        const rows = (await env.DB.prepare("SELECT title, body, created FROM posts WHERE kind = 'changelog' ORDER BY created DESC LIMIT 30").all()).results;
+        if (!rows.length) return reply({ error: "no changelog yet" }, 404);
+        const body = rows.map((r) => "# " + r.title + "  (" + new Date(r.created).toISOString().slice(0, 10) + ")\n\n" + r.body).join("\n\n");
+        return reply({ kind, slug: "", title: "changelog", body });
+      }
+      const row = await env.DB.prepare("SELECT kind, slug, title, body, author, created, updated FROM posts WHERE kind = ? AND slug = ?")
+        .bind(kind, q("slug") || "main")
+        .first();
+      return row ? reply(row) : reply({ error: "no such page" }, 404);
+    }
+    case "/api/admin/post":
+    case "/api/admin/post/delete": {
+      const me = await userForSession(env, body.session);
+      if (!me || me.role !== 1) return reply({ error: "admins only" }, 403);
+      const kind = String(body.kind || "");
+      if (!KINDS.has(kind)) return reply({ error: "news, wiki or changelog" }, 400);
+      if (url.pathname.endsWith("/delete")) {
+        await env.DB.prepare("DELETE FROM posts WHERE kind = ? AND slug = ?").bind(kind, String(body.slug || "")).run();
+        return reply({ ok: true });
+      }
+      const title = String(body.title || "").trim().slice(0, 120);
+      const text = String(body.body || "").slice(0, 60000);
+      if (!title) return reply({ error: "it needs a title" }, 400);
+      const slug = slugOf(body.slug || title);
+      if (!slug) return reply({ error: "that title makes no address; give it one" }, 400);
+      const now = Date.now();
+      await env.DB.prepare(
+        `INSERT INTO posts (kind, slug, title, body, author, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (kind, slug) DO UPDATE SET title = excluded.title, body = excluded.body, updated = excluded.updated`,
+      )
+        .bind(kind, slug, title, text, me.name, now, now)
+        .run();
+      return reply({ ok: true, kind, slug });
     }
     case "/api/admin/reports":
     case "/api/admin/report":

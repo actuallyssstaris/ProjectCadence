@@ -5,6 +5,7 @@
 #include "online.h"
 
 #include <ctype.h>
+#include <stdint.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -501,13 +502,25 @@ static bool news_key(js *j, const char *key, void *ctx)
     }
 }
 
+static char server[160];
+
+void web_init(const char *s) { snprintf(server, sizeof(server), "%s", s); }
+
 static void *news_thread(void *arg)
 {
-    (void)arg;
+    int src = (int)(intptr_t)arg;
     static web_news n;
     memset(&n, 0, sizeof(n));
-    char *body = NULL;
-    int st = public_get("https://osu.ppy.sh/api/v2/news", &body);
+    n.src = src;
+    char *body = NULL, url[240];
+    int st;
+    if (src == WEB_OURS) {
+        size_t len;
+        snprintf(url, sizeof(url), "%s/api/posts?kind=news", server);
+        st = net_get(url, &body, &len);
+    } else {
+        st = public_get("https://osu.ppy.sh/api/v2/news", &body);
+    }
     if (st == 200 && body) {
         js j = {body};
         json_object(&j, news_key, &n);
@@ -520,12 +533,14 @@ static void *news_thread(void *arg)
     return NULL;
 }
 
-void web_news_get(void)
+void web_news_get(int src)
 {
     pthread_mutex_lock(&lock);
     news_got.state = WEB_LOADING;
+    news_got.src = src;
+    news_got.count = 0;
     pthread_mutex_unlock(&lock);
-    spawn(news_thread, NULL);
+    spawn(news_thread, (void *)(intptr_t)src);
 }
 
 void web_news_read(web_news *out)
@@ -589,19 +604,25 @@ static void page_markdown(web_page *pg, const char *md)
                             memcpy(out + k, p + i + 1, tl);
                             k += tl;
                         }
-                        /* wiki links look like /wiki/Some_page */
+                        /* wiki links look like /wiki/Some_page (#/wiki/ on our site);
+                         * anything on the web is kept whole for the browser */
                         const char *href = mid + 2;
                         size_t hl = (size_t)(close - href);
-                        if (hl > 6 && !strncmp(href, "/wiki/", 6)) {
+                        if (hl > 1 && *href == '#')
+                            href++, hl--;
+                        bool wiki = hl > 6 && !strncmp(href, "/wiki/", 6);
+                        bool web = hl > 8 && (!strncmp(href, "http://", 7) || !strncmp(href, "https://", 8));
+                        if (wiki) {
                             href += 6;
                             hl -= 6;
-                            if (pg->nlinks < 40 && hl < 90) {
-                                snprintf(pg->links[pg->nlinks], sizeof(pg->links[0]), "%.*s", (int)hl, href);
-                                char *hash = strchr(pg->links[pg->nlinks], '#');
-                                if (hash)
-                                    *hash = 0;
+                        }
+                        if ((wiki || web) && pg->nlinks < 40 && hl < sizeof(pg->links[0]) - 1) {
+                            snprintf(pg->links[pg->nlinks], sizeof(pg->links[0]), "%.*s", (int)hl, href);
+                            char *hash = wiki ? strchr(pg->links[pg->nlinks], '#') : NULL;
+                            if (hash)
+                                *hash = 0;
+                            if (pg->links[pg->nlinks][0])
                                 pg->nlinks++;
-                            }
                         }
                         i = (size_t)(close - p) + 1;
                         continue;
@@ -630,11 +651,48 @@ static void page_markdown(web_page *pg, const char *md)
     }
 }
 
+enum { PAGE_OSU_WIKI, PAGE_CHANGELOG, PAGE_OURS };
 typedef struct {
     int gen;
-    bool changelog;
-    char path[128];
+    int kind;
+    char path[128]; /* our pages: "wiki/slug" or "news/slug" */
 } page_req;
+
+static bool our_post_key(js *j, const char *key, void *ctx)
+{
+    char **f = ctx;
+    if (!strcmp(key, "title")) return json_str(j, f[0], 120);
+    if (!strcmp(key, "body")) return json_str(j, f[1], 60000);
+    return false;
+}
+
+/* one of our pages, or the whole changelog when slug is empty */
+static int our_page(web_page *pg, const char *kind, const char *slug)
+{
+    static char title[120], text[60000];
+    char url[400], *body = NULL;
+    size_t len;
+    snprintf(url, sizeof(url), "%s/api/post?kind=%s&slug=%s", server, kind, slug);
+    int st = net_get(url, &body, &len);
+    if (st == 200 && body) {
+        title[0] = text[0] = 0;
+        char *f[2] = {title, text};
+        js j = {body};
+        json_object(&j, our_post_key, f);
+        if (slug[0] && title[0]) {
+            char head[140];
+            snprintf(head, sizeof(head), "# %s", title);
+            page_line(pg, head, strlen(head));
+        }
+        page_markdown(pg, text);
+    }
+    free(body);
+    if (slug[0])
+        snprintf(pg->url, sizeof(pg->url), "%s/#/%s/%s", server, kind, slug);
+    else
+        snprintf(pg->url, sizeof(pg->url), "%s/#/%s", server, kind);
+    return st;
+}
 
 static bool release_key(js *j, const char *key, void *ctx)
 {
@@ -650,11 +708,19 @@ static void *page_thread(void *arg)
     page_req *q = arg;
     static web_page pg;
     memset(&pg, 0, sizeof(pg));
-    snprintf(pg.path, sizeof(pg.path), "%s", q->changelog ? "changelog" : q->path);
+    snprintf(pg.path, sizeof(pg.path), "%s", q->kind == PAGE_CHANGELOG ? "changelog" : q->path);
     char url[400], *body = NULL;
     size_t len;
-    int st;
-    if (q->changelog) {
+    int st = -1;
+    if (q->kind == PAGE_OURS) {
+        char kind[16];
+        const char *slash = strchr(q->path, '/');
+        snprintf(kind, sizeof(kind), "%.*s", slash ? (int)(slash - q->path) : 0, q->path);
+        st = our_page(&pg, kind, slash ? slash + 1 : "main");
+    } else if (q->kind == PAGE_CHANGELOG && (st = our_page(&pg, "changelog", "")) == 200 && pg.count) {
+        /* ours, written on the site */
+    } else if (q->kind == PAGE_CHANGELOG) {
+        snprintf(pg.url, sizeof(pg.url), "https://github.com/actuallyssstaris/ProjectCadence/releases");
         static const char *const hdr[] = {"User-Agent", "ProjectCadence", "Accept", "application/vnd.github+json", NULL};
         st = net_request("GET", "https://api.github.com/repos/actuallyssstaris/ProjectCadence/releases?per_page=10", hdr, NULL, &body, &len);
         if (st == 200 && body && *body == '[') {
@@ -687,6 +753,7 @@ static void *page_thread(void *arg)
             path[k++] = *c == ' ' ? '_' : *c;
         path[k] = 0;
         snprintf(url, sizeof(url), "https://raw.githubusercontent.com/ppy/osu-wiki/master/wiki/%s/en.md", path);
+        snprintf(pg.url, sizeof(pg.url), "https://osu.ppy.sh/wiki/en/%s", path);
         st = net_get(url, &body, &len);
         if (st == 200 && body)
             page_markdown(&pg, body);
@@ -702,24 +769,43 @@ static void *page_thread(void *arg)
     return NULL;
 }
 
-static void page_ask(const char *path, bool changelog)
+static void page_ask(const char *path, int kind)
 {
     page_req *q = calloc(1, sizeof(*q));
     if (!q)
         return;
-    q->changelog = changelog;
+    q->kind = kind;
     snprintf(q->path, sizeof(q->path), "%s", path);
     pthread_mutex_lock(&lock);
     q->gen = ++page_gen;
     page_got.state = WEB_LOADING;
-    snprintf(page_got.path, sizeof(page_got.path), "%s", changelog ? "changelog" : path);
+    page_got.count = page_got.nlinks = 0;
+    page_got.url[0] = 0;
+    snprintf(page_got.path, sizeof(page_got.path), "%s", kind == PAGE_CHANGELOG ? "changelog" : path);
     pthread_mutex_unlock(&lock);
     if (!spawn(page_thread, (req *)q))
         free(q);
 }
 
-void web_wiki_get(const char *path) { page_ask(path, false); }
-void web_changelog_get(void) { page_ask("", true); }
+void web_wiki_get(int src, const char *path)
+{
+    if (src == WEB_OSU) {
+        page_ask(path, PAGE_OSU_WIKI);
+        return;
+    }
+    char p[128];
+    snprintf(p, sizeof(p), "wiki/%s", path);
+    page_ask(p, PAGE_OURS);
+}
+
+void web_post_get(const char *slug)
+{
+    char p[128];
+    snprintf(p, sizeof(p), "news/%s", slug);
+    page_ask(p, PAGE_OURS);
+}
+
+void web_changelog_get(void) { page_ask("", PAGE_CHANGELOG); }
 
 void web_page_read(web_page *out)
 {
